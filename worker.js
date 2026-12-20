@@ -391,7 +391,9 @@ class RoomEngine {
     this.bot = {
       active: false, role: 'thunder', name: 'Бот-напарник',
       x: 24, y: 0, z: 0, yaw: Math.PI, hp: 220, maxHp: 220,
-      atk: 0, atkCd: 0, cd: [0, 0, 0], inv: 0, combat: 0, ship: false, walk: 0, amp: 0
+      sx: 20, sz: -58, syaw: Math.PI,
+      atk: 0, atkCd: 0, cd: [0, 0, 0], inv: 0, combat: 0, ship: false, walk: 0, amp: 0,
+      buyCd: 1.5, ecoT: 0.8, colCd: 0
     };
 
     // Стан симуляції світу
@@ -696,10 +698,13 @@ class RoomEngine {
 
   resetBot() {
     const sp = this.world.homeSpawns[this.bot.role];
+    const sh = this.world.shipSpawns[this.bot.role];
     Object.assign(this.bot, {
       x: sp.x, y: 0, z: sp.z, yaw: Math.PI,
+      sx: sh.x, sz: sh.z, syaw: Math.PI,
       hp: this.maxHp(), maxHp: this.maxHp(),
-      atk: 0, atkCd: 0, cd: [0, 0, 0], inv: 0, combat: 0, ship: false, walk: 0, amp: 0
+      atk: 0, atkCd: 0, cd: [0, 0, 0], inv: 0, combat: 0, ship: false, walk: 0, amp: 0,
+      buyCd: 1.5, ecoT: 0.8, colCd: 0
     });
   }
 
@@ -1394,53 +1399,252 @@ class RoomEngine {
     }
   }
 
+  nearestIslandIdx(x, z) {
+    const isl = this.world.islands;
+    for (let i = 0; i < isl.length; i++) {
+      if (Math.hypot(x - isl[i].x, z - isl[i].z) <= isl[i].r + 12) return i;
+    }
+    return -1;
+  }
+
+  pickBotPurchase(curIsl, includeRemoteHome = false) {
+    const b = this.bot;
+    const W = this.world;
+    const own = [];
+    const shared = [];
+    for (const it of W.items) {
+      if (!this.itemVisible(it)) continue;
+      const isl = it.isl ?? 0;
+      const onScope = isl === curIsl || (includeRemoteHome && isl === 0);
+      if (!onScope) continue;
+      if (it.side === b.role) own.push(it);
+      else if (it.side === 'both') shared.push(it);
+    }
+    own.sort((a, c) => a.price - c.price);
+    shared.sort((a, c) => a.price - c.price);
+    // Спочатку бот розвиває власне крило (дропери, полірувальники, авто-збір, святилище)
+    const cash = this.wallets[b.role] || 0;
+    if (own.length && shared.length) {
+      if (cash >= own[0].price) return own[0];
+      if (shared[0].price * 1.6 < own[0].price) return shared[0];
+      return own[0];
+    }
+    if (own.length) return own[0];
+    if (shared.length) return shared[0];
+    return null;
+  }
+
   stepBot(dt) {
     const b = this.bot;
     const human = [...this.clients.values()][0];
     if (!human) return;
+    const W = this.world;
     b.maxHp = this.maxHp();
-    b.ship = human.ship;
+    b.buyCd = Math.max(0, (b.buyCd || 0) - dt);
+    b.colCd = Math.max(0, (b.colCd || 0) - dt);
+    b.ecoT = (b.ecoT || 0) - dt;
 
-    // Шукаємо найближчого живого ворога поруч із гравцем
-    let target = null, bd = 48;
-    if (!human.ship) {
-      for (const e of this.enemies) {
-        if (e.dead || e.gone) continue;
-        const dh = Math.hypot(e.x - human.x, e.z - human.z);
-        if (dh < 52 && dh < bd) { bd = dh; target = e; }
+    // 1. Супровід на кораблі: коли гравець кудись пливе, бот пливе поруч на власному кораблі
+    const hasShip = this.owned.has(W.prefix + 'ship');
+    if (human.ship && hasShip) {
+      const side = b.role === 'fire' ? -15 : 15;
+      const hAng = human.syaw || human.yaw || 0;
+      const gx = human.x + Math.cos(hAng) * side - Math.sin(hAng) * 12;
+      const gz = human.z - Math.sin(hAng) * side - Math.cos(hAng) * 12;
+      if (!b.ship) {
+        b.ship = true;
+        b.x = gx; b.z = gz; b.y = 0;
+      }
+      const dx = gx - b.x, dz = gz - b.z, d = Math.hypot(dx, dz);
+      if (d > 140) {
+        b.x = gx; b.z = gz;
+      } else if (d > 1.5) {
+        const sp = Math.min(48, Math.max(24, d * 2.2));
+        b.x += dx / d * sp * dt;
+        b.z += dz / d * sp * dt;
+      }
+      const targetYaw = d > 4 ? Math.atan2(dx, dz) : hAng;
+      let da = targetYaw - b.yaw;
+      da = Math.atan2(Math.sin(da), Math.cos(da));
+      b.yaw += da * Math.min(1, dt * 6);
+      b.y = 0; b.amp = 0; b.walk = 0;
+      b.sx = b.x; b.sz = b.z; b.syaw = b.yaw;
+
+      // Поки пливемо, бот усе одно може віддалено забрати свою домашню скриню й докупити дропер
+      if (b.ecoT <= 0) {
+        b.ecoT = 3.2;
+        const ownBelt = W.belts.find(q => q.wallet === b.role && this.owned.has(q.gate));
+        if (ownBelt && (this.chests[ownBelt.key] || 0) >= 15) this.tryCollect(b, ownBelt.key);
+        const want = this.pickBotPurchase(0, true);
+        if (want && want.side === b.role && this.wallets[b.role] >= want.price && b.buyCd <= 0) {
+          this.tryBuy(b, want.id);
+          b.buyCd = 2.6;
+        }
+      }
+      return;
+    }
+
+    // Висадка з корабля поруч із гравцем
+    if (b.ship && !human.ship) {
+      b.ship = false;
+      b.y = 0;
+      const offX = b.role === 'fire' ? -7 : 7;
+      b.x = human.x + offX; b.z = human.z + 4;
+      if (hasShip) {
+        const sOff = b.role === 'fire' ? -14 : 14;
+        b.sx = human.sx + sOff;
+        b.sz = human.sz + 4;
+        b.syaw = human.syaw || Math.PI;
       }
     }
 
+    const humanIsl = this.nearestIslandIdx(human.x, human.z);
+    const botIsl = this.nearestIslandIdx(b.x, b.z);
+
+    // Якщо гравець опинився на іншому острові або занадто далеко — швидко переходимо до нього
+    const distToHuman = Math.hypot(human.x - b.x, human.z - b.z);
+    if ((humanIsl >= 0 && botIsl >= 0 && humanIsl !== botIsl) || distToHuman > 105) {
+      const offX = b.role === 'fire' ? -7 : 7;
+      b.x = human.x + offX; b.z = human.z + 4; b.y = human.y;
+      b.walk = 0; b.amp = 0;
+      if (hasShip && Math.hypot(b.sx - human.sx, b.sz - human.sz) > 90) {
+        b.sx = human.sx + (b.role === 'fire' ? -14 : 14);
+        b.sz = human.sz + 4;
+        b.syaw = human.syaw || Math.PI;
+      }
+    }
+
+    const curIsl = humanIsl >= 0 ? humanIsl : botIsl;
+
+    // 2. Пошук ворогів і босів (приорітет — боси та хвиля захоплення!)
+    let target = null, bestScore = 1e9;
+    const capHere = this.cap && this.cap.islIdx === curIsl;
+    for (const e of this.enemies) {
+      if (e.dead || e.gone) continue;
+      const dh = Math.hypot(e.x - human.x, e.z - human.z);
+      const db = Math.hypot(e.x - b.x, e.z - b.z);
+      const onCap = capHere && e.wave;
+      if (onCap || dh < 58 || db < 42) {
+        const score = (e.boss ? db - 25 : db) + (onCap ? -12 : 0);
+        if (score < bestScore) { bestScore = score; target = e; }
+      }
+    }
+
+    // Якщо є ворог — бот атакує, ухиляється від телеграфів боса й кидає стихійні скіли для ПЕРЕВАНТАЖЕННЯ
     if (target) {
       const dx = target.x - b.x, dz = target.z - b.z, d = Math.hypot(dx, dz);
       b.yaw = Math.atan2(dx, dz);
-      if (d > 5.5) {
-        const sp = 18 * this.speedMult();
-        b.x += dx / d * sp * dt; b.z += dz / d * sp * dt;
-        b.walk += dt * 11; b.amp = 0.8;
+      const hitRange = 5.2 + target.sc * 1.25;
+      const sp = 18.5 * this.speedMult();
+      if (target.boss && target.wind > 0 && d < 12) {
+        // Невеликий відхід убік під час удару боса
+        const px = -dz / Math.max(1, d), pz = dx / Math.max(1, d);
+        b.x += px * sp * 0.85 * dt;
+        b.z += pz * sp * 0.85 * dt;
+        b.walk += dt * 11; b.amp = 0.85;
+      } else if (d > hitRange) {
+        b.x += dx / Math.max(0.01, d) * sp * dt;
+        b.z += dz / Math.max(0.01, d) * sp * dt;
+        b.walk += dt * 11; b.amp = 0.85;
       } else {
         b.amp = 0;
         if (b.atkCd <= 0) this.playerAttack(b);
       }
-      // Бот активно кидає стихійні скіли для реакції ПЕРЕВАНТАЖЕННЯ!
-      if (d < 34) {
-        if (this.hasSkill(3) && b.cd[2] <= 0 && target.boss) this.playerCast(b, 3);
+      if (d < 38) {
+        if (this.hasSkill(3) && b.cd[2] <= 0 && (target.boss || d < 24)) this.playerCast(b, 3);
         else if (this.hasSkill(2) && b.cd[1] <= 0) this.playerCast(b, 2);
         else if (b.cd[0] <= 0) this.playerCast(b, 1);
       }
-    } else {
-      // Тримаємося поруч із напарником
-      const offX = b.role === 'fire' ? -7 : 7;
-      const gx = human.x + offX, gz = human.z + 5;
-      const dx = gx - b.x, dz = gz - b.z, d = Math.hypot(dx, dz);
-      if (d > 48 || human.ship) {
-        b.x = gx; b.z = gz; b.y = human.y; b.walk = 0; b.amp = 0;
-      } else if (d > 2.2) {
-        const sp = 17.5 * this.speedMult();
-        b.x += dx / d * sp * dt; b.z += dz / d * sp * dt;
-        b.yaw = Math.atan2(dx, dz); b.walk += dt * 10; b.amp = 0.75;
-      } else b.amp = 0;
+      // Навіть у бою на чужому острові раз на кілька секунд бот підтримує власне крило вдома
+      if (curIsl !== 0 && b.ecoT <= 0) {
+        b.ecoT = 4.5;
+        const ownBelt = W.belts.find(q => q.wallet === b.role && this.owned.has(q.gate));
+        if (ownBelt && (this.chests[ownBelt.key] || 0) >= 20) this.tryCollect(b, ownBelt.key);
+        const wantHome = this.pickBotPurchase(0, true);
+        if (wantHome && wantHome.side === b.role && this.wallets[b.role] >= wantHome.price && b.buyCd <= 0) {
+          this.tryBuy(b, wantHome.id);
+          b.buyCd = 2.8;
+        }
+      }
+      return;
     }
+
+    // 3. Автономна гра тайкуна: збір скарбів, скринь та купівля дроперів / апгрейдів
+    const moveTo = (tx, tz, stopDist, speed = 17.5) => {
+      const dx = tx - b.x, dz = tz - b.z, d = Math.hypot(dx, dz);
+      if (d > stopDist) {
+        const sp = speed * this.speedMult();
+        b.x += dx / Math.max(0.01, d) * sp * dt;
+        b.z += dz / Math.max(0.01, d) * sp * dt;
+        b.yaw = Math.atan2(dx, dz);
+        b.walk += dt * 10.5;
+        b.amp = 0.8;
+        return false;
+      }
+      b.amp = 0;
+      return true;
+    };
+
+    // 3a. Якщо поруч на цьому острові є скарб — бот біжить і забирає його для обох!
+    if (this.tre && this.tre.islIdx === curIsl && Math.hypot(this.tre.x - b.x, this.tre.z - b.z) < 55) {
+      if (moveTo(this.tre.x, this.tre.z, 4.2, 18.5)) this.tryClaimTreasure(b);
+      return;
+    }
+
+    // 3b. Якщо бот на іншому острові (не на базі) — віддалено розвиває власне домашнє крило
+    if (curIsl !== 0 && b.ecoT <= 0) {
+      b.ecoT = 3.2;
+      const ownBelt = W.belts.find(q => q.wallet === b.role && this.owned.has(q.gate));
+      if (ownBelt && (this.chests[ownBelt.key] || 0) >= 15) this.tryCollect(b, ownBelt.key);
+      const wantHome = this.pickBotPurchase(0, true);
+      if (wantHome && wantHome.side === b.role && this.wallets[b.role] >= wantHome.price && b.buyCd <= 0) {
+        this.tryBuy(b, wantHome.id);
+        b.buyCd = 2.6;
+      }
+    }
+
+    // 3c. На поточному острові (база або захоплений острів з фабрикою): реально підходить до скринь і купує кнопки!
+    if (curIsl >= 0) {
+      const I = W.islands[curIsl];
+      const want = this.pickBotPurchase(curIsl, false);
+      const beltHere = W.belts.find(q => {
+        if (!this.owned.has(q.gate)) return false;
+        if (curIsl === 0) return q.wallet === b.role;
+        return q.wallet === 'split' && Math.hypot(q.cx - I.x, q.cz - I.z) < I.r + 12;
+      });
+      const chestVal = beltHere ? Math.floor(this.chests[beltHere.key] || 0) : 0;
+
+      // Якщо вже вистачає монет на потрібний дропер/апгрейд — біжимо на кнопку і купуємо!
+      if (want && this.wallets[b.role] >= want.price && b.buyCd <= 0) {
+        if (moveTo(want.btn[0], want.btn[1], 4.2, 18.5)) {
+          this.tryBuy(b, want.id);
+          b.buyCd = 1.6;
+        }
+        return;
+      }
+
+      // Якщо у скрині є монети — біжимо збирати їх
+      const needMore = want ? this.wallets[b.role] < want.price : true;
+      const minCollect = needMore ? 1 : 25;
+      if (beltHere && chestVal >= minCollect && b.colCd <= 0) {
+        if (moveTo(beltHere.cx, beltHere.cz, 5.2, 18.0)) {
+          this.tryCollect(b, beltHere.key);
+          b.colCd = 1.2;
+        }
+        return;
+      }
+
+      // Якщо чекаємо на гроші вдома, стоїмо біля власної скрині/конвеєра, інакше — поруч із гравцем
+      if (curIsl === 0 && beltHere && want && Math.hypot(human.x - I.x, human.z - I.z) < I.r + 6) {
+        moveTo(beltHere.cx + (b.role === 'fire' ? -3.5 : 3.5), beltHere.cz - 2.5, 2.2, 15.5);
+        return;
+      }
+    }
+
+    // 4. Спокійний супровід поруч із гравцем
+    const offX = b.role === 'fire' ? -7 : 7;
+    const gx = human.x + offX, gz = human.z + 5;
+    moveTo(gx, gz, 2.4, 17.5);
   }
 
   stepHazards(dt) {
